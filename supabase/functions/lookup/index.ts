@@ -1,3 +1,14 @@
+import {
+  UrlGuardError,
+  isJustWatchHost,
+  isWikipediaHost,
+  safeDecodeURIComponent,
+  safeFetchOtt,
+  validateOttUrl,
+  verifyBearerUser,
+  wikipediaLang,
+} from "./url-guard.ts";
+
 // lookup: title / IMDb / JustWatch / Netflix(OTT) / Wikipedia URL -> candidates or details. Never fabricates.
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info", "Access-Control-Allow-Methods": "POST, OPTIONS" };
 const UA = { "User-Agent": "Mozilla/5.0 (watchlist-lookup)", "Accept-Language": "ko-KR,ko;q=0.9,en;q=0.8" };
@@ -68,7 +79,7 @@ async function details(imdb: string, hint?: { title?: string; year?: string; typ
 const unesc = (x: string) => x.replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16))).replace(/&amp;/g, "&").replace(/&#39;/g, "'").replace(/&quot;/g, '"');
 const STRIP = /\s*[|\-–:]\s*(넷플릭스|Netflix|TVING|티빙|Disney\+|디즈니\+|웨이브|wavve|쿠팡플레이|Coupang Play|왓챠|WATCHA|Apple TV.*|Prime Video).*$/i;
 async function pageTitles(url: string): Promise<string[]> {
-  const r = await fetch(url, { headers: { ...UA, "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)" }, redirect: "follow" }); if (!r.ok) return [];
+  const r = await safeFetchOtt(url, { headers: { ...UA, "User-Agent": "Googlebot/2.1 (+http://www.google.com/bot.html)" } }); if (!r.ok) return [];
   const h = await r.text(); const out: string[] = [];
   const og = h.match(/<meta[^>]+property="og:title"[^>]+content="([^"]+)"/i)?.[1]; const tt = h.match(/<title>([^<]+)<\/title>/i)?.[1];
   for (const m of [og, tt]) if (m) out.push(unesc(m).replace(STRIP, "").replace(/\s*(시청하기|보기|Watch)\s*$/i, "").trim());
@@ -77,8 +88,8 @@ async function pageTitles(url: string): Promise<string[]> {
 }
 // OTT link: read page title, then confirm via JustWatch that an offer URL contains the link's content id
 async function fromOtt(url: string) {
-  const u = new URL(url); const tok = u.pathname.split("/").filter(Boolean).pop() || "";
-  const titles = await pageTitles(url);
+  const u = validateOttUrl(url); const tok = u.pathname.split("/").filter(Boolean).pop() || "";
+  const titles = await pageTitles(u.toString());
   for (const t of titles) {
     const { nodes } = await justwatch(t).catch(() => ({ nodes: [] as any[] }));
     const n = tok.length >= 4 ? nodes.find((x: any) => (x.offers || []).some((o: any) => (o.standardWebURL || "").includes(tok))) : null;
@@ -91,10 +102,9 @@ async function fromOtt(url: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
-  // logged-in users only
   const auth = req.headers.get("Authorization") || "";
-  const u = await fetch(`${Deno.env.get("SUPABASE_URL")}/auth/v1/user`, { headers: { Authorization: auth, apikey: Deno.env.get("SUPABASE_ANON_KEY")! } });
-  if (!auth.startsWith("Bearer ") || !u.ok) return j({ error: "로그인이 필요해요." }, 401);
+  const authed = await verifyBearerUser(auth, Deno.env.get("SUPABASE_URL"), Deno.env.get("SUPABASE_ANON_KEY"));
+  if (!authed) return j({ error: "로그인이 필요해요." }, 401);
   let body: any = {}; try { body = await req.json(); } catch { /* */ }
   const q = String(body.q || "").trim().slice(0, 500);
   try {
@@ -103,9 +113,12 @@ Deno.serve(async (req) => {
     const tt = q.match(/tt\d{5,}/)?.[0];
     if (tt) return j({ kind: "details", item: await details(tt) });
     if (/^https?:\/\//i.test(q)) {
-      const url = new URL(q);
-      if (/wikipedia\.org$/.test(url.hostname)) {
-        const lang = url.hostname.split(".")[0], t = decodeURIComponent(url.pathname.replace(/^\/wiki\//, ""));
+      let url: URL;
+      try { url = new URL(q); } catch { return j({ error: "올바르지 않은 URL 형식이에요." }, 400); }
+      if (isWikipediaHost(url.hostname)) {
+        const lang = wikipediaLang(url.hostname);
+        const t = safeDecodeURIComponent(url.pathname.replace(/^\/wiki\//, ""));
+        if (!lang || t === null) return j({ error: "올바르지 않은 위키백과 링크예요." }, 400);
         const r = await (await fetch(`https://${lang}.wikipedia.org/w/api.php?action=query&prop=pageprops&format=json&redirects=1&titles=${encodeURIComponent(t)}`, { headers: UA })).json();
         const qid = (Object.values(r.query?.pages || {})[0] as any)?.pageprops?.wikibase_item;
         const e = qid ? (await wdEntities([qid], "claims"))[qid] : null;
@@ -113,10 +126,12 @@ Deno.serve(async (req) => {
         if (imdb) return j({ kind: "details", item: await details(imdb) });
         return j({ kind: "candidates", items: await search(t.replace(/_/g, " ").replace(/\s*\(.*\)$/, "")), note: "위키백과 문서에 IMDb ID가 없어 제목으로 찾았어요." });
       }
-      if (/justwatch\.com$/.test(url.hostname)) {
-        const slug = decodeURIComponent(url.pathname.split("/").filter(Boolean).pop() || "").replace(/-\d{4}$/, "").replace(/-/g, " ");
+      if (isJustWatchHost(url.hostname)) {
+        const decodedPath = safeDecodeURIComponent(url.pathname);
+        if (decodedPath === null) return j({ error: "올바르지 않은 JustWatch 링크예요." }, 400);
+        const slug = (decodedPath.split("/").filter(Boolean).pop() || "").replace(/-\d{4}$/, "").replace(/-/g, " ");
         const { nodes } = await justwatch(slug);
-        const n = nodes.find((x: any) => x.content?.fullPath && decodeURIComponent(x.content.fullPath) === decodeURIComponent(url.pathname)) || null;
+        const n = nodes.find((x: any) => x.content?.fullPath && safeDecodeURIComponent(x.content.fullPath) === decodedPath) || null;
         const imdb = n?.content?.externalIds?.imdbId;
         if (imdb) return j({ kind: "details", item: await details(imdb) });
         return j({ kind: "candidates", items: await imdbSuggest(slug), note: "JustWatch 링크에서 작품을 정확히 찾지 못해 제목으로 찾았어요." });
@@ -126,5 +141,8 @@ Deno.serve(async (req) => {
       return j(res);
     }
     return j({ kind: "candidates", items: await search(q) });
-  } catch (e) { return j({ error: "조회 중 오류: " + (e as Error).message }, 502); }
+  } catch (e) {
+    if (e instanceof UrlGuardError) return j({ error: e.message }, e.status);
+    return j({ error: "조회 중 오류: " + (e as Error).message }, 502);
+  }
 });
