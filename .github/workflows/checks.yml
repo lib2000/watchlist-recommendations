@@ -1,0 +1,44 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run check scripts and test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          checks=(scripts/check-*.mjs)
+          if (( ${#checks[@]} )); then
+            for check in "${checks[@]}"; do
+              echo "::group::Running $check"
+              node "$check"
+              echo "::endgroup::"
+            done
+          else
+            echo "No scripts/check-*.mjs files found; skipping."
+          fi
+
+          tests=(tests/*.test.mjs)
+          if (( ${#tests[@]} )); then
+            node --test "${tests[@]}"
+          else
+            echo "No tests/*.test.mjs files found; skipping."
+          fi
